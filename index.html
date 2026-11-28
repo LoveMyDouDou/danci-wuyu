@@ -1903,6 +1903,7 @@
         </div>
         <div class="reader-actions">
           <button class="reader-btn" id="readAloudBtn" onclick="toggleChapterSpeak()" title="整章朗读">🔊</button>
+          <button class="reader-btn" id="accentBtn" onclick="toggleAccent()" style="font-size:15px;font-weight:700" title="切换英音/美音">英</button>
           <button class="reader-btn" onclick="toggleBookmark()" title="收藏章节">⭐</button>
           <button class="reader-btn" onclick="goToCatalog()" title="返回目录">☰</button>
         </div>
@@ -2398,7 +2399,7 @@ function renderCardView(content, chapter) {
     html += `<div class="flash-card" onclick="flipCard(this)">
       <div class="flash-inner">
         <div class="flash-face flash-front">
-          <button class="speak-btn" onclick="speakWord(event,'${w}')">🔊</button>
+          <button class="speak-btn" onclick="speakWord(event,'${w}',this)">🔊</button>
           <div class="flash-word">${w}</div>
           <div class="flash-phonetic">${v.phonetic}</div>
           <div class="flash-tag">点击翻面 →</div>
@@ -2418,17 +2419,128 @@ function flipCard(el) {
   el.classList.toggle('flipped');
 }
 
-function speakWord(e, word) {
-  // 支持两种调用：speakWord(event, word) 或 speakWord(word)
-  if (typeof e === 'string') { word = e; e = null; }
-  if (e && e.stopPropagation) e.stopPropagation();
-  if (!('speechSynthesis' in window)) return;
-  speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(word);
-  utter.lang = 'en-US';
-  utter.rate = 0.9;
-  speechSynthesis.speak(utter);
+// ========== 单词发音：词典真人音频（英音/美音）+ 浏览器语音兜底 ==========
+// 有道词典发音接口：type=1 英式，type=2 美式；第二音源为 dictionaryapi.dev 提供的剑桥/牛津音频
+const ACCENT_SOURCES = {
+  uk: [
+    w => `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(w)}&type=1`,
+    w => `https://api.dictionaryapi.dev/media/pronunciations/en/${encodeURIComponent(w)}-uk.mp3`
+  ],
+  us: [
+    w => `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(w)}&type=2`,
+    w => `https://api.dictionaryapi.dev/media/pronunciations/en/${encodeURIComponent(w)}-us.mp3`
+  ]
+};
+let wordAccent = (() => { try { return localStorage.getItem('danci_accent') === 'us' ? 'us' : 'uk'; } catch (e) { return 'uk'; } })();
+let wordAudio = null;
+let wordAudioBtn = null;
+let wordAudioToken = 0;
+
+function toggleAccent() {
+  wordAccent = wordAccent === 'uk' ? 'us' : 'uk';
+  try { localStorage.setItem('danci_accent', wordAccent); } catch (e) {}
+  syncAccentBtn();
+  if (typeof toast === 'function') toast(wordAccent === 'uk' ? '已切换为英式发音 🔊' : '已切换为美式发音 🔊');
 }
+
+function syncAccentBtn() {
+  const b = document.getElementById('accentBtn');
+  if (!b) return;
+  b.textContent = wordAccent === 'uk' ? '英' : '美';
+  b.title = wordAccent === 'uk' ? '当前：英式发音（点击切换为美音）' : '当前：美式发音（点击切换为英音）';
+}
+
+function setSpeakBtnState(btn, on) {
+  if (btn && btn.classList) btn.classList.toggle('playing', !!on);
+}
+
+function stopWordAudio() {
+  wordAudioToken++;
+  if (wordAudio) {
+    try {
+      wordAudio.pause();
+      wordAudio.onerror = wordAudio.onplaying = wordAudio.onended = wordAudio.ontimeupdate = null;
+    } catch (e) {}
+  }
+  if ('speechSynthesis' in window) { try { speechSynthesis.cancel(); } catch (e) {} }
+  setSpeakBtnState(wordAudioBtn, false);
+  wordAudioBtn = null;
+}
+
+// 词典音频都失败时的最后兜底：浏览器自带 TTS（修好中文系统/Chrome 静音问题）
+function speakWithTTS(word) {
+  if (!('speechSynthesis' in window)) return false;
+  try {
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utter = new SpeechSynthesisUtterance(word);
+    utter.lang = wordAccent === 'us' ? 'en-US' : 'en-GB';
+    utter.rate = 0.85;
+    const voices = synth.getVoices() || [];
+    const v = voices.find(x => x.lang && new RegExp('^en[-_]' + (wordAccent === 'us' ? 'US' : 'GB'), 'i').test(x.lang))
+           || voices.find(x => /^en/i.test(x.lang));
+    if (v) utter.voice = v;
+    // cancel() 之后要让出一次事件循环，否则 Chrome 会出现静音
+    setTimeout(() => { try { synth.resume(); synth.speak(utter); } catch (e) {} }, 60);
+    return true;
+  } catch (e) { return false; }
+}
+
+function playWordAudio(word, btn, sources, idx, token) {
+  if (token !== wordAudioToken) return;
+  if (idx >= sources.length) {
+    if (!speakWithTTS(word) && typeof toast === 'function') toast('发音加载失败，请检查网络后重试');
+    setSpeakBtnState(btn, false);
+    return;
+  }
+  if (!wordAudio) wordAudio = new Audio();
+  const a = wordAudio;
+  a.onerror = a.onplaying = a.onended = a.ontimeupdate = null;
+  let settled = false;
+  const markPlaying = () => {
+    if (settled || token !== wordAudioToken) return;
+    settled = true;
+    setSpeakBtnState(btn, true);
+  };
+  const fail = () => {
+    if (settled || token !== wordAudioToken) return;
+    settled = true;
+    a.onerror = a.onplaying = a.onended = a.ontimeupdate = null;
+    setSpeakBtnState(btn, false);
+    playWordAudio(word, btn, sources, idx + 1, token);
+  };
+  a.onplaying = markPlaying;
+  a.ontimeupdate = () => { if (a.currentTime > 0) markPlaying(); };
+  a.onended = () => { if (token === wordAudioToken) setSpeakBtnState(btn, false); };
+  a.onerror = fail;
+  try {
+    a.pause();
+    a.src = sources[idx](word);
+    const p = a.play();
+    if (p && p.catch) p.catch(fail);
+  } catch (e) { fail(); return; }
+  // 网络慢或请求被拦截时 6 秒后自动切换到下一个音源
+  setTimeout(() => { if (!settled && token === wordAudioToken) fail(); }, 6000);
+}
+
+function speakWord(e, word, btn) {
+  // 兼容 speakWord(event, word, btn) / speakWord(word)
+  if (typeof e === 'string') { word = e; e = null; btn = null; }
+  if (e && e.stopPropagation) e.stopPropagation();
+  if (!word) return;
+  if (!btn || !btn.classList) {
+    btn = (e && e.currentTarget && e.currentTarget.classList && e.currentTarget.classList.contains('speak-btn'))
+      ? e.currentTarget
+      : (e && e.target && e.target.closest ? e.target.closest('.speak-btn') : null);
+  }
+  stopWordAudio();
+  wordAudioBtn = btn;
+  const token = wordAudioToken;
+  playWordAudio(word, btn, ACCENT_SOURCES[wordAccent], 0, token);
+}
+
+// 页面载入时同步英/美音按钮状态
+syncAccentBtn();
 
 // ========== 整章朗读 ==========
 let speakActive = false;
@@ -2496,17 +2608,26 @@ function toggleChapterSpeak() {
   speakActive = true;
   setReadAloudUI(true);
 
-  queue.forEach((seg, i) => {
-    const utter = new SpeechSynthesisUtterance(seg.text);
-    utter.lang = seg.lang;
-    utter.rate = seg.lang === 'en-US' ? 0.85 : 1.0;
-    utter.onstart = () => { if (speakActive) highlightPara(seg.para); };
-    if (i === queue.length - 1) {
-      utter.onend = () => { if (speakActive) stopChapterSpeak(); };
-      utter.onerror = () => { if (speakActive) stopChapterSpeak(); };
-    }
-    speechSynthesis.speak(utter);
-  });
+  const voices = speechSynthesis.getVoices() || [];
+  const pickVoice = (lang) => voices.find(v => v.lang && v.lang.replace('_', '-').toLowerCase() === lang.toLowerCase()) || null;
+  // cancel() 之后延迟再开始，规避 Chrome 首次朗读静音
+  setTimeout(() => {
+    if (!speakActive) return;
+    try { speechSynthesis.resume(); } catch (e) {}
+    queue.forEach((seg, i) => {
+      const utter = new SpeechSynthesisUtterance(seg.text);
+      utter.lang = seg.lang;
+      utter.rate = seg.lang === 'en-US' ? 0.85 : 1.0;
+      const v = pickVoice(seg.lang);
+      if (v) utter.voice = v;
+      utter.onstart = () => { if (speakActive) highlightPara(seg.para); };
+      if (i === queue.length - 1) {
+        utter.onend = () => { if (speakActive) stopChapterSpeak(); };
+        utter.onerror = () => { if (speakActive) stopChapterSpeak(); };
+      }
+      speechSynthesis.speak(utter);
+    });
+  }, 80);
 }
 
 // ========== 进度导入导出 ==========
@@ -2598,7 +2719,7 @@ function renderDictView(content, chapter) {
   let html = `<div class="mode-hint">🎧 <b>听写模式</b>：点 🔊 听发音，在输入框拼出单词；全部写完后点「提交批改」。中文释义已给出作提示。</div>`;
   words.forEach(w => {
     html += `<div class="dict-row" data-word="${w}">
-      <button class="speak-btn" onclick="speakWord(event,'${w}')">🔊</button>
+      <button class="speak-btn" onclick="speakWord(event,'${w}',this)">🔊</button>
       <input class="dict-input" type="text" placeholder="输入单词…" autocomplete="off" autocapitalize="off" spellcheck="false">
       <span class="dict-hint">${chapter.vocab[w].meaning}</span>
     </div>`;
@@ -2667,7 +2788,7 @@ function renderGenreWords() {
     Object.entries(ch.vocab).forEach(([w, v]) => {
       const inBook = !!wordbook[w];
       html += `<div class="word-tile${inBook ? ' open' : ''}" onclick="this.classList.toggle('open')">
-        <button class="speak-btn" onclick="speakWord(event,'${w}')">🔊</button>
+        <button class="speak-btn" onclick="speakWord(event,'${w}',this)">🔊</button>
         <div class="wt-word">${w}</div>
         <div class="wt-ph">${v.phonetic}</div>
         <div class="wt-meaning">${v.meaning}</div>
@@ -2720,7 +2841,7 @@ function renderReview() {
     <div class="flash-card review-flash" onclick="flipCard(this)">
       <div class="flash-inner">
         <div class="flash-face flash-front">
-          <button class="speak-btn" onclick="speakWord(event,'${item.word}')">🔊</button>
+          <button class="speak-btn" onclick="speakWord(event,'${item.word}',this)">🔊</button>
           <div class="flash-word">${item.word}</div>
           <div class="flash-phonetic">${item.phonetic || ''}</div>
           <div class="flash-tag">先回忆释义，点击翻面 →</div>
@@ -2776,7 +2897,7 @@ function showWordTooltip(element) {
   tooltip.innerHTML = `
     <div class="tooltip-word">
       <span>${word}</span>
-      <button class="speak-btn" onclick="speakWord('${word}')" title="朗读发音">🔊</button>
+      <button class="speak-btn" onclick="speakWord(event,'${word}',this)" title="朗读发音">🔊</button>
     </div>
     <div class="tooltip-phonetic">${vocab.phonetic}</div>
     <div class="tooltip-meaning">${vocab.meaning}</div>
@@ -3006,7 +3127,7 @@ function renderWordbook() {
       <div class="word-item-main">
         <div class="word-item-word">
           <span>${item.word}</span>
-          <button class="speak-btn" onclick="event.stopPropagation(); speakWord('${item.word}')" title="朗读发音">🔊</button>
+          <button class="speak-btn" onclick="speakWord(event,'${item.word}',this)" title="朗读发音">🔊</button>
           <span style="font-size:12px;opacity:0.5;margin-left:4px;">${item.phonetic}</span>
         </div>
         <div class="word-item-meaning">${item.meaning}</div>
